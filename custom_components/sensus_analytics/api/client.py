@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 import socket
 from typing import Any, NoReturn
 from urllib.parse import urljoin, urlsplit
@@ -89,21 +89,27 @@ class SensusAnalyticsApiClient:
         meter_number: str,
         target_date: datetime,
     ) -> dict[str, Any]:
-        """Authenticate and fetch daily plus best-effort hourly meter data."""
+        """Authenticate and fetch daily plus best-effort hourly meter data.
+
+        target_date is the previous local day. The day after it is fetched too, because some
+        utilities publish hours while the day is still running.
+        """
         await self.async_authenticate()
         daily_data = await self._async_get_daily_data(account_number, meter_number)
 
         try:
-            hourly_data = await self._async_get_hourly_data(
-                account_number=account_number,
-                meter_number=meter_number,
-                target_date=target_date,
-            )
+            for key, day in (
+                ("hourly_usage_data", target_date),
+                ("hourly_usage_today", target_date + timedelta(days=1)),
+            ):
+                daily_data[key] = await self._async_get_hourly_data(
+                    account_number=account_number,
+                    meter_number=meter_number,
+                    target_date=day,
+                )
         except SensusAnalyticsApiClientError as exception:
-            # Hourly data only feeds the "last hour" sensors, so never let it fail the whole update
+            # Hourly data is best effort, so never let it fail the whole update
             LOGGER.warning("Failed to fetch Sensus hourly data: %s", exception)
-        else:
-            daily_data["hourly_usage_data"] = hourly_data
 
         return daily_data
 

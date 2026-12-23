@@ -161,6 +161,35 @@ async def test_async_get_data_fetches_daily_and_hourly_data() -> None:
     assert session.gets[0]["params"]["zoom"] == "day"
 
 
+@pytest.mark.asyncio
+async def test_async_get_data_also_fetches_the_next_day() -> None:
+    """Today's hours are requested next to the previous day's, within the same login."""
+    session = FakeSession()
+
+    data = await _get_data(_client(session))
+
+    assert data["hourly_usage_today"] == data["hourly_usage_data"]
+    next_day = datetime(2024, 5, 2, tzinfo=ZoneInfo("America/Los_Angeles"))
+    assert [call["params"]["start"] for call in session.gets] == [
+        int(TARGET_DATE.timestamp() * 1000),
+        int(next_day.timestamp() * 1000),
+    ]
+    assert len(session.posts) == 2
+
+
+@pytest.mark.asyncio
+async def test_async_get_data_keeps_the_previous_day_when_today_fails() -> None:
+    """A failed request for today doesn't lose the previous day's hours."""
+    session = FakeSession()
+    responses = iter([FakeResponse(200, HOURLY_PAYLOAD), FakeResponse(500, body="")])
+    session.get = lambda url, **kwargs: next(responses)
+
+    data = await _get_data(_client(session))
+
+    assert len(data["hourly_usage_data"]) == 1
+    assert "hourly_usage_today" not in data
+
+
 @pytest.mark.parametrize("status", [200, 401])
 @pytest.mark.asyncio
 async def test_async_authenticate_raises_for_rejected_credentials(status: int) -> None:

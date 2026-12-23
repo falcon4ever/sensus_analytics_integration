@@ -1,7 +1,8 @@
 """Import Sensus hourly water usage into Home Assistant long-term statistics.
 
-Sensus only publishes a day's hourly usage after that day has ended, so a sensor can never
-report water at the hour it was used. Instead, each hour is written as an external statistic
+Sensus publishes hourly usage late: some utilities a few hours later, others only after the day
+has ended. A sensor can therefore never report water at the hour it was used. Instead, each hour
+is written as an external statistic
 (``sensus_analytics:<account>_<meter>_water_<unit>``) timestamped at the hour the water was
 actually used, which lets the Energy dashboard match the Sensus portal day for day.
 
@@ -12,8 +13,9 @@ Every successful coordinator refresh schedules an import run in the background:
   corrections are picked up without rewriting the database on every poll.
 - The first run backfills ``BACKFILL_DAYS`` days before the previous day; later runs fill any
   gap since the last imported hour (for example after Home Assistant was offline).
-- The previous day is always rewritten, with the running sum rebuilt from the last statistic
-  before the first rewritten hour, so corrections never double count.
+- The previous day and today's published hours are always rewritten, with the running sum rebuilt
+  from the last statistic before the first rewritten hour, so corrections never double count.
+- Sensus reports 0 for hours it hasn't published yet, so a 0 after the latest meter read is skipped.
 
 The ``import_history`` action imports older history on demand (see ``async_import_history``):
 it fetches every day from a chosen start date, writes nothing unless every day was fetched, and
@@ -104,14 +106,22 @@ def display_unit(entry: SensusAnalyticsConfigEntry) -> str:
     return UNIT_CCF
 
 
+def latest_read_time(coordinator_data: dict[str, Any]) -> datetime | None:
+    """Return when Sensus last read the meter, if it says so."""
+    timestamp_ms = as_float(coordinator_data.get("latestReadTime"))
+    return None if timestamp_ms is None else datetime.fromtimestamp(timestamp_ms / 1000, tz=UTC)
+
+
 def hourly_usage(
     entries: list[dict[str, Any]],
     target_unit: str,
     fallback_unit: Any = None,
+    latest_read: datetime | None = None,
 ) -> HourlyUsage | None:
     """Return usage per UTC hour start, converted to the target unit.
 
-    Entries without a usage value or with a timestamp that isn't on the hour are skipped.
+    Entries without a usage value or with a timestamp that isn't on the hour are skipped, and so
+    are zeros for hours that end after the latest read, because those aren't published yet.
     Returns None when the Sensus unit can't be converted to the target unit.
     """
     usage_by_hour: HourlyUsage = {}
@@ -122,6 +132,8 @@ def hourly_usage(
             continue
         start = datetime.fromtimestamp(timestamp_ms / 1000, tz=UTC)
         if start.minute or start.second or start.microsecond:
+            continue
+        if not usage and latest_read is not None and start + timedelta(hours=1) > latest_read:
             continue
         source_unit = normalized_unit(entry.get("usage_unit")) or normalized_unit(fallback_unit)
         converted = convert_volume(usage, source_unit, target_unit)
@@ -160,7 +172,7 @@ class SensusAnalyticsStatisticsImporter:
         self._lock = asyncio.Lock()
         self._task: asyncio.Task[None] | None = None
         self._history_task: asyncio.Task[None] | None = None
-        # The previous day's data as of the last complete import
+        # The previous day's and today's data as of the last complete import
         self._fingerprint: tuple[Any, ...] | None = None
         self._unknown_unit_logged = False
         self.unit = display_unit(entry)
@@ -250,11 +262,23 @@ class SensusAnalyticsStatisticsImporter:
             return None, 0.0
         return dt_util.utc_from_timestamp(start), float(rows[0].get("sum") or 0)
 
+    def _published_usage(
+        self,
+        entries: list[dict[str, Any]] | None,
+        coordinator_data: dict[str, Any],
+    ) -> HourlyUsage | None:
+        """Return the published usage per hour in the display unit, or None for an unknown unit."""
+        return hourly_usage(
+            entries or [],
+            self.unit,
+            coordinator_data.get("usageUnit"),
+            latest_read_time(coordinator_data),
+        )
+
     async def _async_import(self) -> None:
         """Import the hourly usage (called with the lock held)."""
         coordinator_data = self._entry.runtime_data.coordinator.data or {}
-        fallback_unit = coordinator_data.get("usageUnit")
-        yesterday = hourly_usage(coordinator_data.get("hourly_usage_data") or [], self.unit, fallback_unit)
+        yesterday = self._published_usage(coordinator_data.get("hourly_usage_data"), coordinator_data)
         if yesterday is None:
             self._warn_unknown_unit()
             return
@@ -263,7 +287,12 @@ class SensusAnalyticsStatisticsImporter:
             LOGGER.debug("No hourly usage to import for %s", self.statistic_id)
             return
 
-        fingerprint = (self.statistic_id, tuple(sorted(yesterday.items())))
+        recent = dict(yesterday)
+        # Without a latest read, today's unpublished zeros look the same as hours without usage
+        if latest_read_time(coordinator_data) is not None:
+            recent.update(self._published_usage(coordinator_data.get("hourly_usage_today"), coordinator_data) or {})
+
+        fingerprint = (self.statistic_id, tuple(sorted(recent.items())))
         if fingerprint == self._fingerprint:
             LOGGER.debug("Hourly usage for %s is unchanged, skipping import", self.statistic_id)
             return
@@ -271,15 +300,15 @@ class SensusAnalyticsStatisticsImporter:
         local_tz = self._local_tz
         data_day = min(yesterday).astimezone(local_tz).date()
         last_start, last_sum = await self._async_last_statistic()
-        first_day = self._first_day_to_fetch(data_day, last_start)
+        first_day = self._first_day_to_fetch(data_day, max(recent), last_start)
         if first_day is None:
             LOGGER.debug("Statistics for %s are newer than the hourly data, skipping import", self.statistic_id)
             return
 
         days = [first_day + timedelta(days=offset) for offset in range((data_day - first_day).days)]
-        usage, complete = await self._async_fetch_days(days, fallback_unit)
+        usage, complete = await self._async_fetch_days(days, coordinator_data)
         if complete:
-            usage.update(yesterday)
+            usage.update(recent)
         if not usage:
             return
 
@@ -297,13 +326,17 @@ class SensusAnalyticsStatisticsImporter:
         if complete:
             self._fingerprint = fingerprint
 
-    def _first_day_to_fetch(self, data_day: date, last_start: datetime | None) -> date | None:
-        """Return the first local day to write, or None when the statistics are already ahead."""
+    def _first_day_to_fetch(self, data_day: date, newest_hour: datetime, last_start: datetime | None) -> date | None:
+        """Return the first local day to write, or None when the statistics are already ahead.
+
+        They are ahead when today's hours were imported before but are missing now (for example after
+        a failed fetch); rewriting only the previous day would then break the running sum.
+        """
         local_tz = self._local_tz
         oldest_day = data_day - timedelta(days=BACKFILL_DAYS)
         if last_start is None:
             return oldest_day
-        if last_start >= _local_day_start(data_day + timedelta(days=1), local_tz):
+        if last_start > newest_hour and last_start >= _local_day_start(data_day + timedelta(days=1), local_tz):
             return None
 
         last_day = last_start.astimezone(local_tz).date()
@@ -312,7 +345,11 @@ class SensusAnalyticsStatisticsImporter:
         first_day = last_day if last_start + timedelta(hours=1) < _local_day_start(next_day, local_tz) else next_day
         return min(max(first_day, oldest_day), data_day)
 
-    async def _async_fetch_days(self, days: list[date], fallback_unit: Any) -> tuple[HourlyUsage, bool]:
+    async def _async_fetch_days(
+        self,
+        days: list[date],
+        coordinator_data: dict[str, Any],
+    ) -> tuple[HourlyUsage, bool]:
         """Fetch hourly usage for past local days, one request at a time.
 
         Stops at the first failure so the running sum only ever covers contiguous days; the
@@ -336,7 +373,7 @@ class SensusAnalyticsStatisticsImporter:
                     exception,
                 )
                 return usage, False
-            day_usage = hourly_usage(entries, self.unit, fallback_unit)
+            day_usage = self._published_usage(entries, coordinator_data)
             if day_usage is None:
                 self._warn_unknown_unit()
                 return usage, False
@@ -347,8 +384,7 @@ class SensusAnalyticsStatisticsImporter:
         """Import history (called with the lock held)."""
         local_tz = self._local_tz
         coordinator_data = self._entry.runtime_data.coordinator.data or {}
-        fallback_unit = coordinator_data.get("usageUnit")
-        yesterday = hourly_usage(coordinator_data.get("hourly_usage_data") or [], self.unit, fallback_unit)
+        yesterday = self._published_usage(coordinator_data.get("hourly_usage_data"), coordinator_data)
         if yesterday is None:
             self._warn_unknown_unit()
             raise SensusAnalyticsHistoryImportError("the Sensus usage unit is not supported")
@@ -365,7 +401,7 @@ class SensusAnalyticsStatisticsImporter:
             last_day = last_fetch_day = dt_util.now(local_tz).date() - timedelta(days=2)
 
         days = [start_date + timedelta(days=offset) for offset in range((last_fetch_day - start_date).days + 1)]
-        usage_by_day = await self._async_fetch_history(days, fallback_unit)
+        usage_by_day = await self._async_fetch_history(days, coordinator_data)
         use_coordinator_day = data_day is not None and data_day >= start_date
         if use_coordinator_day:
             usage_by_day.append((last_day, yesterday))
@@ -382,11 +418,15 @@ class SensusAnalyticsStatisticsImporter:
 
         await self._async_write_history(usage)
         if use_coordinator_day:
-            # The next regular run skips this data but still imports later corrections
+            # The next regular run skips this data unless there are corrections or hours from today
             self._fingerprint = (self.statistic_id, tuple(sorted(yesterday.items())))
         return SensusAnalyticsHistoryImportResult(first_day=first_day, days=(last_day - first_day).days + 1)
 
-    async def _async_fetch_history(self, days: list[date], fallback_unit: Any) -> list[tuple[date, HourlyUsage]]:
+    async def _async_fetch_history(
+        self,
+        days: list[date],
+        coordinator_data: dict[str, Any],
+    ) -> list[tuple[date, HourlyUsage]]:
         """Fetch every day, one request at a time, retrying each day before giving up."""
         usage_by_day: list[tuple[date, HourlyUsage]] = []
         for index, day in enumerate(days):
@@ -394,7 +434,7 @@ class SensusAnalyticsStatisticsImporter:
                 await asyncio.sleep(HISTORY_REQUEST_DELAY)
             # Log in once at the start; retries log in again in case the session expired
             entries = await self._async_fetch_history_day(day, authenticate=index == 0)
-            day_usage = hourly_usage(entries, self.unit, fallback_unit)
+            day_usage = self._published_usage(entries, coordinator_data)
             if day_usage is None:
                 self._warn_unknown_unit()
                 raise SensusAnalyticsHistoryImportError("the Sensus usage unit is not supported")

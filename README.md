@@ -115,7 +115,7 @@ Use **Reconfigure** to update the URL, credentials, account number, or meter num
 
 ## Energy Dashboard
 
-The integration imports Sensus hourly usage into Home Assistant's long-term statistics as **Sensus Analytics water usage**. Each hour's water is recorded on the **same day and at the same hour it was actually used**, not when Home Assistant received it. For example, water used at 7 AM on Monday shows up in the Energy dashboard **at 7 AM on Monday**, not on Tuesday. It just doesn't show up right away: Sensus only publishes a day's data after that day ends (around midnight), so it can take up to about 24 hours before Monday's hours appear. Once they do, the daily and hourly charts match the Sensus portal.
+The integration imports Sensus hourly usage into Home Assistant's long-term statistics as **Sensus Analytics water usage**. Each hour's water is recorded on the **same day and at the same hour it was actually used**, not when Home Assistant received it. For example, water used at 7 AM on Monday shows up in the Energy dashboard **at 7 AM on Monday**, not on Tuesday. It just doesn't show up right away: depending on your utility, Sensus publishes hours a few hours later on the same day, or the whole day after it ends (around midnight), so it can take up to about 24 hours before Monday's hours appear. Once they do, the daily and hourly charts match the Sensus portal.
 
 To use it (or to switch over after updating from an older version):
 
@@ -126,7 +126,7 @@ To use it (or to switch over after updating from an older version):
 Good to know:
 
 - **It backfills 30 days.** The first import also fills in the 30 days before yesterday, so the Energy dashboard has history right away. If Home Assistant is offline for a few days, the missing days are filled in when it comes back. To go further back, see [Importing older history](#importing-older-history).
-- **Data still arrives after midnight, but it lands on the correct day and hour.** Yesterday stays empty until Sensus publishes it (around midnight), then fills in with each hour in its right place. Late corrections replace the earlier numbers.
+- **Data arrives late, but it lands on the correct day and hour.** Hours stay empty until Sensus publishes them, then fill in at their right place. Late corrections to today and yesterday replace the earlier numbers.
 - **The statistic uses your display unit.** Changing Unit Type starts a new statistic (backfilled the same way), so pick **Sensus Analytics water usage** again in the Energy settings afterwards.
 - **With more than one meter**, each statistic's name ends with its meter number.
 - **The Last Hour sensors stay.** They still show the same clock hour from the previous day and remain useful for automations.
@@ -149,10 +149,10 @@ Good to know:
 
 Water data from Sensus Analytics is not real time, so it is normal for the sensors to lag behind your actual usage.
 
-- **Data arrives once a day.** Sensus Analytics usually holds the day's readings and releases the whole previous day at about local midnight. Small late corrections can trickle in over the next few hours (updates have been seen between about 1 AM and 8 AM).
-- **Sensors record data when it arrives.** Home Assistant can't backdate sensor history, so a day's water appears in the sensors at the start of the next day.
-- **The Energy dashboard shows water on the correct day and hour, once it arrives.** The [Sensus Analytics water usage](#energy-dashboard) statistic is backdated to when the water was used. Monday's 7 AM shower appears at 7 AM on Monday, not on Tuesday, but only after Sensus publishes Monday's data around midnight. Until then, Monday's hours stay empty, so expect a delay of up to about 24 hours.
-- **Daily Usage and Last Read describe the previous day.**
+- **It depends on your utility.** Some portals show today's hours a few hours after the water was used. Others hold the day's readings and release the whole previous day at about local midnight. Small late corrections can trickle in over the next few hours (updates have been seen between about 1 AM and 8 AM).
+- **Sensors record data when it arrives.** Home Assistant can't backdate sensor history, so water appears in the sensors when Sensus publishes it, not when it was used.
+- **The Energy dashboard shows water on the correct day and hour, once it arrives.** The [Sensus Analytics water usage](#energy-dashboard) statistic is backdated to when the water was used. Monday's 7 AM shower appears at 7 AM on Monday, not on Tuesday, but only after Sensus publishes that hour. Until then it stays empty, so expect a delay of a few hours up to about 24 hours.
+- **Daily Usage describes the latest day Sensus has published.** That is today or the previous day, depending on your utility.
 - **The Last Hour sensors show the same clock hour from the previous day.**
 - **Reloading won't make data arrive sooner.** The `sensus_analytics.reload_data` action only fetches what Sensus Analytics has already published.
 
