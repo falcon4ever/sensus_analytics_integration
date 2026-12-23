@@ -112,17 +112,40 @@ class FakeSensus:
         self.fetched: list[date] = []
         self.authenticated: list[bool] = []
         self.fail_on: set[date] = set()
+        self.today: list[dict[str, Any]] | None = None
+        self.latest_read: datetime | None = None
 
     def set_yesterday(self, yesterday: date) -> None:
         """Move to a new day."""
         self.yesterday = yesterday
         self.hourly = _day_entries(yesterday, self.usage_fn)
 
+    def publish(self, latest_read: datetime, today: date | None = None) -> None:
+        """Publish hours up to the latest read; like Sensus, report 0 for every hour after it."""
+        today = today or latest_read.date()
+        self.latest_read = latest_read
+        self.yesterday = today - timedelta(days=1)
+        self.hourly = self.entries(self.yesterday)
+        self.today = self.entries(today)
+
+    def entries(self, day: date) -> list[dict[str, Any]]:
+        """Return a day's entries as Sensus reports them right now."""
+        entries = _day_entries(day, self.usage_fn)
+        if self.latest_read is not None:
+            for entry in entries:
+                if entry["timestamp"] / 1000 + 3600 > self.latest_read.timestamp():
+                    entry["usage"] = 0.0
+        return entries
+
     async def get_data(self, **_: Any) -> dict[str, Any]:
         """Return what async_get_data returns."""
         data: dict[str, Any] = {"dailyUsage": 100, "billingUsage": 500, "usageUnit": "CF"}
         if self.hourly is not None:
             data["hourly_usage_data"] = self.hourly
+        if self.today is not None:
+            data["hourly_usage_today"] = self.today
+        if self.latest_read is not None:
+            data["latestReadTime"] = int(self.latest_read.timestamp() * 1000)
         return data
 
     async def get_hourly_data(self, *, target_date: datetime, authenticate: bool = True, **_: Any) -> list[dict]:
@@ -132,7 +155,7 @@ class FakeSensus:
         self.authenticated.append(authenticate)
         if day in self.fail_on:
             raise SensusAnalyticsApiClientCommunicationError("boom")
-        return _day_entries(day, self.usage_fn)
+        return self.entries(day)
 
 
 @pytest.fixture
@@ -409,6 +432,150 @@ async def test_dst_days_import_every_hour(
     yesterday_rows = [row for row in rows if row["start"] >= _day_start(yesterday).timestamp()]
     assert len(yesterday_rows) == hours
     assert [row["state"] for row in yesterday_rows] == pytest.approx(_expected_ccf(yesterday))
+    _assert_chained(rows)
+
+
+def _local(day: int, hour: int, minute: int = 0) -> datetime:
+    """Return a local time in September 2026."""
+    return datetime(2026, 9, day, hour, minute, tzinfo=_local_tz())
+
+
+def _day_rows(rows: list[dict[str, Any]], day: date) -> list[dict[str, Any]]:
+    """Return the rows of one local day."""
+    start, end = _day_start(day).timestamp(), _day_start(day + timedelta(days=1)).timestamp()
+    return [row for row in rows if start <= row["start"] < end]
+
+
+async def test_todays_published_hours_are_imported(hass: HomeAssistant, fake_sensus: FakeSensus) -> None:
+    """Today's hours arrive through the day, and unpublished hours are not stored as zero usage."""
+    today = date(2026, 9, 22)
+    # Hour 3 really had no usage, unlike the zeros after the latest read
+    fake_sensus.usage_fn = lambda day, hour: 0.0 if hour == 3 else _default_usage(day, hour)
+    fake_sensus.publish(_local(22, 9))
+    entry = await _setup(hass)
+
+    rows = await _rows(hass)
+    expected = _expected_ccf(today, fake_sensus.usage_fn)
+    assert [row["state"] for row in _day_rows(rows, today)] == pytest.approx(expected[:9])
+    assert len(_day_rows(rows, date(2026, 9, 21))) == 24
+    _assert_chained(rows)
+
+    fake_sensus.fetched.clear()
+    fake_sensus.publish(_local(22, 12))
+    await _refresh(hass, entry)
+
+    rows = await _rows(hass)
+    assert [row["state"] for row in _day_rows(rows, today)] == pytest.approx(expected[:12])
+    _assert_chained(rows)
+    assert fake_sensus.fetched == []
+
+
+async def test_yesterday_is_corrected_while_today_has_hours(hass: HomeAssistant, fake_sensus: FakeSensus) -> None:
+    """Late corrections to yesterday still land once hours from today are stored."""
+    fake_sensus.publish(_local(22, 9))
+    entry = await _setup(hass)
+
+    def corrected(day: date, hour: int) -> float:
+        return _default_usage(day, hour) + (50 if day == date(2026, 9, 21) and hour == 20 else 0)
+
+    fake_sensus.usage_fn = corrected
+    fake_sensus.publish(_local(22, 9))
+    await _refresh(hass, entry)
+
+    rows = await _rows(hass)
+    yesterday = [row["state"] for row in _day_rows(rows, date(2026, 9, 21))]
+    assert yesterday == pytest.approx(_expected_ccf(date(2026, 9, 21), corrected))
+    assert len(_day_rows(rows, date(2026, 9, 22))) == 9
+    _assert_chained(rows)
+
+
+async def test_failed_fetch_of_today_keeps_the_sum_continuous(hass: HomeAssistant, fake_sensus: FakeSensus) -> None:
+    """A correction waits until today's hours are back, so their sums can be rebuilt with it."""
+    fake_sensus.publish(_local(22, 9))
+    entry = await _setup(hass)
+    before = await _rows(hass)
+
+    fake_sensus.usage_fn = lambda day, hour: _default_usage(day, hour) + 1
+    fake_sensus.publish(_local(22, 9))
+    today, fake_sensus.today = fake_sensus.today, None
+    await _refresh(hass, entry)
+    assert await _rows(hass) == before
+
+    fake_sensus.today = today
+    await _refresh(hass, entry)
+    after = await _rows(hass)
+    assert len(after) == len(before)
+    assert after[-1]["sum"] == pytest.approx(before[-1]["sum"] + (24 + 9) / 100)
+    _assert_chained(after)
+
+
+async def test_unpublished_evening_is_filled_after_being_offline(
+    hass: HomeAssistant,
+    fake_sensus: FakeSensus,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Hours missing just after midnight are not frozen as zeros when Home Assistant goes offline."""
+    freezer.move_to(_local(23, 0, 30))
+    fake_sensus.publish(_local(22, 21), today=date(2026, 9, 23))
+    entry = await _setup(hass)
+    assert len(_day_rows(await _rows(hass), date(2026, 9, 22))) == 21
+
+    freezer.move_to(_local(26, 10))
+    fake_sensus.fetched.clear()
+    fake_sensus.publish(_local(26, 8))
+    await _refresh(hass, entry)
+
+    assert fake_sensus.fetched == [date(2026, 9, day) for day in (22, 23, 24)]
+    rows = await _rows(hass)
+    for day in (22, 23, 24, 25):
+        expected = _expected_ccf(date(2026, 9, day))
+        assert [row["state"] for row in _day_rows(rows, date(2026, 9, day))] == pytest.approx(expected)
+    assert len(_day_rows(rows, date(2026, 9, 26))) == 8
+    _assert_chained(rows)
+
+
+async def test_today_is_ignored_without_a_latest_read(hass: HomeAssistant, fake_sensus: FakeSensus) -> None:
+    """Without a latest read, today's zeros can't be told apart from unpublished hours."""
+    fake_sensus.today = _day_entries(date(2026, 9, 22))
+    await _setup(hass)
+
+    assert _day_rows(await _rows(hass), date(2026, 9, 22)) == []
+
+
+async def test_today_with_a_dst_change(
+    hass: HomeAssistant,
+    fake_sensus: FakeSensus,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Both 1 AM hours of the day the clocks fall back are imported on that same day."""
+    today = date(2026, 11, 1)
+    freezer.move_to(datetime(2026, 11, 1, 11, 30, tzinfo=_local_tz()))
+    fake_sensus.publish(datetime(2026, 11, 1, 9, tzinfo=_local_tz()))
+    await _setup(hass)
+
+    rows = await _rows(hass)
+    assert [row["state"] for row in _day_rows(rows, today)] == pytest.approx(_expected_ccf(today)[:10])
+    _assert_chained(rows)
+
+
+async def test_history_import_keeps_todays_hours(hass: HomeAssistant, fake_sensus: FakeSensus) -> None:
+    """Importing older history rebuilds the sums of today's hours without dropping them."""
+    fake_sensus.publish(_local(22, 9))
+    await _setup(hass)
+
+    with patch.object(sensus_statistics, "HISTORY_REQUEST_DELAY", 0):
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_IMPORT_HISTORY,
+            {"start_date": "2026-08-20"},
+            blocking=True,
+        )
+        await _wait(hass)
+
+    rows = await _rows(hass)
+    assert rows[0]["start"] == _day_start(date(2026, 8, 20)).timestamp()
+    today = date(2026, 9, 22)
+    assert [row["state"] for row in _day_rows(rows, today)] == pytest.approx(_expected_ccf(today)[:9])
     _assert_chained(rows)
 
 
